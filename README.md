@@ -1,6 +1,6 @@
 # Knob UI
 
-A lightweight demo of a physical-style knob control built with plain HTML, CSS, and JavaScript.
+A lightweight demo of a physical-style knob control built with plain HTML, CSS, and JavaScript. Created as a study of the value-knob pattern to learn how the snap physics and rolling digits work.
 
 ![Knob UI Preview](knob-ui.png)
 
@@ -24,7 +24,3 @@ The knob supports:
 ## Project Files
 
 - `index.html` — the full demo and implementation
-
-## Notes
-
-Place the attached knob image file in the project root as `knob-screenshot.png` so the preview appears in this README.
