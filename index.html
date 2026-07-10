@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Knob UI</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    min-height: 100vh;
+    background: #fff1f1;
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    overflow: hidden;
+  }
+
+  .knob {
+    position: relative;
+    width: 320px;
+    height: 320px;
+    cursor: grab;
+  }
+  .knob.dragging { cursor: grabbing; }
+
+  .credit {
+    max-width: 320px;
+    text-align: center;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #b26b6b;
+    letter-spacing: 0.01em;
+  }
+  .credit a { color: #b04d4d; text-decoration: none; border-bottom: 1px solid #f0c5c5; }
+  .credit a:hover { color: #8a2c2c; }
+
+  .knob-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 1px solid rgba(220, 75, 75, 0.16);
+  }
+
+  .knob-ticks {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .knob-ticks svg { width: 100%; height: 100%; }
+
+  .knob-face {
+    position: absolute;
+    inset: 32px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.08), 0 6px 30px rgba(0, 0, 0, 0.04);
+    z-index: 1;
+  }
+
+  .knob-value {
+    position: absolute;
+    inset: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .digit-col {
+    display: inline-block;
+    height: 100px;
+    overflow: visible;
+    position: relative;
+    filter: url(#vblur);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 30%, #000 70%, transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 30%, #000 70%, transparent 100%);
+  }
+
+  .digit-strip {
+    display: flex;
+    flex-direction: column;
+    will-change: transform;
+  }
+
+  .digit-char {
+    height: 80px;
+    line-height: 80px;
+    font-size: 68px;
+    font-weight: 300;
+    color: #b75a5a;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -2px;
+    width: 42px;
+    flex-shrink: 0;
+  }
+
+  @keyframes snap-pulse {
+    0% { transform: scale(1); }
+    40% { transform: scale(1.06); }
+    100% { transform: scale(1); }
+  }
+  .knob-value.snap { animation: snap-pulse 0.25s ease-out; }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position: absolute">
+  <defs>
+    <filter id="vblur">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="0 0.04" />
+    </filter>
+  </defs>
+</svg>
+
+<div class="knob" id="knob">
+  <div class="knob-ring"></div>
+  <div class="knob-ticks"><svg viewBox="0 0 320 320" id="ticksSvg"></svg></div>
+  <div class="knob-face"></div>
+  <div class="knob-value" id="valueContainer"></div>
+</div>
+
+<p class="credit">
+  A study of the value-knob pattern built from scratch to learn how the snap physics and rolling digits work.
+</p>
+
+<script>
+(() => {
+  const knobEl = document.getElementById("knob");
+  const ticksSvg = document.getElementById("ticksSvg");
+  const valueEl = document.getElementById("valueContainer");
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const CENTER = 160;
+  const MIN_VALUE = 0;
+  const MAX_VALUE = 100;
+  const TICK_COUNT = 80;
+  const ARC_START_DEG = 0;   // 12 o'clock, clockwise
+  const ARC_END_DEG = 340;   // leaves a 20deg dead zone back at 12
+  const ARC_RANGE_DEG = ARC_END_DEG - ARC_START_DEG;
+
+  const TICK_OUTER_R = 144;
+  const TICK_INNER_R = 133;
+  const INDICATOR_R = 126;
+
+  const SNAP_POINTS = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+  const SNAP_CATCH_RANGE = 3;
+  const SNAP_PULL_STRENGTH = 0.4;
+  const SPRING_STIFFNESS = 0.015;
+  const SPRING_DAMPING = 0.92;
+
+  let targetValue = 0;
+  let shownValue = 0;
+  let valueVelocity = 0;
+  let dragging = false;
+  let rafId = null;
+  let lastSnapHit = null;
+
+  const digitColumns = [];
+  const blurFilter = document.querySelector("#vblur feGaussianBlur");
+
+  function makeDigitColumn() {
+    const col = document.createElement("div");
+    col.className = "digit-col";
+    const strip = document.createElement("div");
+    strip.className = "digit-strip";
+    for (let d = 0; d <= 10; d++) {
+      const glyph = document.createElement("div");
+      glyph.className = "digit-char";
+      glyph.textContent = d % 10;
+      strip.appendChild(glyph);
+    }
+    col.appendChild(strip);
+    return { col, strip };
+  }
+
+  function setColumnCount(count) {
+    while (digitColumns.length < count) {
+      const entry = makeDigitColumn();
+      digitColumns.push(entry);
+      valueEl.appendChild(entry.col);
+    }
+    while (digitColumns.length > count) {
+      valueEl.removeChild(digitColumns.pop().col);
+    }
+  }
+
+  // Higher-place digits only roll during the 9->0 rollover of the digit below them,
+  // like a mechanical odometer — this is what makes it read as "physical".
+  function digitOffsetForPlace(value, place) {
+    const scale = Math.pow(10, place);
+    const continuous = (value / scale) % 10;
+    if (place === 0) return continuous;
+    const settled = Math.floor(continuous);
+    const belowContinuous = (value / Math.pow(10, place - 1)) % 10;
+    if (belowContinuous >= 9) return settled + (belowContinuous - 9);
+    return settled;
+  }
+
+  function renderDigits(value, speed) {
+    const clamped = Math.max(0, Math.min(MAX_VALUE, value));
+    const digitCount = clamped >= 100 ? 3 : clamped >= 10 ? 2 : 1;
+    setColumnCount(digitCount);
+    for (let i = 0; i < digitCount; i++) {
+      const place = digitCount - 1 - i;
+      const offset = digitOffsetForPlace(clamped, place);
+      digitColumns[i].strip.style.transform = `translateY(${-offset * 80}px)`;
+    }
+    blurFilter.setAttribute("stdDeviation", `0 ${Math.min(speed * 4, 8).toFixed(2)}`);
+  }
+
+  function buildTicks() {
+    for (let i = 0; i < TICK_COUNT; i++) {
+      const deg = (i / TICK_COUNT) * 360;
+      const rad = ((deg - 90) * Math.PI) / 180;
+      const line = document.createElementNS(SVG_NS, "line");
+      line.setAttribute("x1", CENTER + TICK_OUTER_R * Math.cos(rad));
+      line.setAttribute("y1", CENTER + TICK_OUTER_R * Math.sin(rad));
+      line.setAttribute("x2", CENTER + TICK_INNER_R * Math.cos(rad));
+      line.setAttribute("y2", CENTER + TICK_INNER_R * Math.sin(rad));
+      line.setAttribute("stroke", "#f4c8c8");
+      line.setAttribute("stroke-width", "1.5");
+      line.setAttribute("stroke-linecap", "round");
+      line.classList.add("tick");
+      ticksSvg.appendChild(line);
+    }
+    const indicator = document.createElementNS(SVG_NS, "path");
+    indicator.setAttribute("id", "indicator");
+    indicator.setAttribute("fill", "#d67f7f");
+    ticksSvg.appendChild(indicator);
+  }
+
+  function indicatorPathAt(deg) {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    const perp = rad + Math.PI / 2;
+    const tipR = INDICATOR_R + 12;
+    const tipX = CENTER + tipR * Math.cos(rad);
+    const tipY = CENTER + tipR * Math.sin(rad);
+    const baseR = INDICATOR_R - 2;
+    const baseHalfWidth = 3.5;
+    const b1x = CENTER + baseR * Math.cos(rad) + baseHalfWidth * Math.cos(perp);
+    const b1y = CENTER + baseR * Math.sin(rad) + baseHalfWidth * Math.sin(perp);
+    const b2x = CENTER + baseR * Math.cos(rad) - baseHalfWidth * Math.cos(perp);
+    const b2y = CENTER + baseR * Math.sin(rad) - baseHalfWidth * Math.sin(perp);
+    const midR = INDICATOR_R + 4;
+    const curveWidth = 2.5;
+    const c1x = CENTER + midR * Math.cos(rad) + curveWidth * Math.cos(perp);
+    const c1y = CENTER + midR * Math.sin(rad) + curveWidth * Math.sin(perp);
+    const c2x = CENTER + midR * Math.cos(rad) - curveWidth * Math.cos(perp);
+    const c2y = CENTER + midR * Math.sin(rad) - curveWidth * Math.sin(perp);
+    return `M${tipX},${tipY} Q${c1x},${c1y} ${b1x},${b1y} A${baseHalfWidth},${baseHalfWidth} 0 0,1 ${b2x},${b2y} Q${c2x},${c2y} ${tipX},${tipY}Z`;
+  }
+
+  function valueToAngle(value) {
+    const frac = (value - MIN_VALUE) / (MAX_VALUE - MIN_VALUE);
+    return ARC_START_DEG + frac * ARC_RANGE_DEG;
+  }
+
+  function angleToTickIndex(deg) {
+    let a = deg % 360;
+    if (a < 0) a += 360;
+    return Math.round((a / 360) * TICK_COUNT) % TICK_COUNT;
+  }
+
+  function paintDial(value) {
+    const angle = valueToAngle(value);
+    const startIdx = angleToTickIndex(ARC_START_DEG);
+    const curIdx = angleToTickIndex(angle);
+    const ticks = ticksSvg.querySelectorAll(".tick");
+    ticks.forEach((tick, i) => {
+      const active = startIdx <= curIdx ? i >= startIdx && i <= curIdx : i >= startIdx || i <= curIdx;
+      tick.setAttribute("stroke", active ? "#c86565" : "#f4c8c8");
+      tick.setAttribute("stroke-width", active ? "2" : "1.5");
+    });
+    document.getElementById("indicator").setAttribute("d", indicatorPathAt(angle));
+    renderDigits(value, Math.abs(valueVelocity));
+  }
+
+  function nearestSnapPoint(value) {
+    let best = null;
+    let bestDist = Infinity;
+    for (const point of SNAP_POINTS) {
+      const dist = Math.abs(value - point);
+      if (dist < bestDist) { bestDist = dist; best = point; }
+    }
+    return bestDist <= SNAP_CATCH_RANGE ? best : null;
+  }
+
+  function pulseSnapFeedback() {
+    valueEl.classList.remove("snap");
+    void valueEl.offsetWidth;
+    valueEl.classList.add("snap");
+  }
+
+  function tickSpring() {
+    let target = targetValue;
+    if (!dragging) {
+      const snap = nearestSnapPoint(target);
+      if (snap !== null) target = snap;
+    }
+    const force = (target - shownValue) * SPRING_STIFFNESS;
+    valueVelocity = (valueVelocity + force) * SPRING_DAMPING;
+    shownValue += valueVelocity;
+
+    const rounded = Math.round(shownValue);
+    const hit = nearestSnapPoint(rounded);
+    if (hit !== null && hit === rounded && lastSnapHit !== hit) {
+      lastSnapHit = hit;
+      if (!dragging) pulseSnapFeedback();
+    }
+    if (hit === null || hit !== rounded) lastSnapHit = null;
+
+    if (Math.abs(valueVelocity) > 0.01 || Math.abs(target - shownValue) > 0.05) {
+      paintDial(shownValue);
+      rafId = requestAnimationFrame(tickSpring);
+    } else {
+      shownValue = target;
+      paintDial(shownValue);
+      rafId = null;
+    }
+  }
+
+  function setTarget(value) {
+    targetValue = Math.max(MIN_VALUE, Math.min(MAX_VALUE, value));
+    if (!rafId) rafId = requestAnimationFrame(tickSpring);
+  }
+
+  function pointerToValue(clientX, clientY) {
+    const rect = knobEl.getBoundingClientRect();
+    const dx = clientX - (rect.left + rect.width / 2);
+    const dy = clientY - (rect.top + rect.height / 2);
+    let angle = Math.atan2(dy, dx) * (180 / Math.PI) + 90;
+    if (angle < 0) angle += 360;
+    if (angle > ARC_END_DEG) {
+      const distToEnd = angle - ARC_END_DEG;
+      const distToStart = 360 - angle;
+      angle = distToStart < distToEnd ? ARC_START_DEG : ARC_END_DEG;
+    }
+    let value = MIN_VALUE + ((angle - ARC_START_DEG) / ARC_RANGE_DEG) * (MAX_VALUE - MIN_VALUE);
+    const snap = nearestSnapPoint(value);
+    if (snap !== null) value += (snap - value) * SNAP_PULL_STRENGTH;
+    return value;
+  }
+
+  knobEl.addEventListener("pointerdown", (event) => {
+    dragging = true;
+    knobEl.classList.add("dragging");
+    knobEl.setPointerCapture(event.pointerId);
+    setTarget(pointerToValue(event.clientX, event.clientY));
+  });
+
+  knobEl.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    setTarget(pointerToValue(event.clientX, event.clientY));
+  });
+
+  function endDrag() {
+    dragging = false;
+    knobEl.classList.remove("dragging");
+    const snap = nearestSnapPoint(targetValue);
+    if (snap !== null) {
+      targetValue = snap;
+      pulseSnapFeedback();
+    }
+    if (!rafId) rafId = requestAnimationFrame(tickSpring);
+  }
+  knobEl.addEventListener("pointerup", endDrag);
+  knobEl.addEventListener("pointercancel", endDrag);
+
+  buildTicks();
+  paintDial(shownValue);
+})();
+</script>
+</body>
+</html>
